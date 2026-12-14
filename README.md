@@ -64,6 +64,109 @@ Pick the adapter with `CATALOG_ADAPTER` (`memory` by default,
 an adapter (see below) — the CLI, the Next.js route and the registry entry
 (`server.json`) all reuse the same tool definitions and privilege boundary.
 
+## Install in your client
+
+The npm package speaks **stdio**. This repo does not ship a public URL. Deploy the Next.js route yourself and the endpoint is **Streamable HTTP** at `https://TU_DOMINIO/api/mcp`. `storefront-mcp --http` is a local plain JSON-RPC listener for curl; ChatGPT and other remote connectors do not speak to it.
+
+Leave `MCP_SECRET` unset and only the public tools are announced. `TU_TOKEN` below is a placeholder: replace it locally, and do not commit a real secret.
+
+### Claude Desktop and Claude Code
+
+Claude Code, stdio:
+
+```bash
+claude mcp add storefront -- npx -y storefront-mcp
+```
+
+Claude Desktop reads `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows: `%APPDATA%\Claude\claude_desktop_config.json`). Add the server beside the keys already in the file, then quit and reopen the app:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"]
+    }
+  }
+}
+```
+
+Back office on stdio. There is no HTTP header, so the process environment is the gate:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"],
+      "env": { "MCP_SECRET": "TU_TOKEN" }
+    }
+  }
+}
+```
+
+After the Next.js route is deployed, Claude Code can use Streamable HTTP:
+
+```bash
+claude mcp add --transport http storefront https://TU_DOMINIO/api/mcp
+```
+
+### ChatGPT
+
+ChatGPT connectors and Developer mode accept **remote HTTP servers only**. `npx storefront-mcp` is stdio, so ChatGPT cannot start it. A connector needs your own deployed route, `https://TU_DOMINIO/api/mcp` (Streamable HTTP). A stdio-only install needs that remote URL, or a bridge in front of the process. Public tools need no token. For the back office, send `Authorization: Bearer TU_TOKEN`.
+
+### Cursor
+
+Project file `.cursor/mcp.json`, or `~/.cursor/mcp.json` for every project. stdio:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"]
+    }
+  }
+}
+```
+
+Streamable HTTP, once you have a URL:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "url": "https://TU_DOMINIO/api/mcp"
+    }
+  }
+}
+```
+
+### Grok
+
+stdio. `grok mcp add` writes `~/.grok/config.toml` (pass `--scope project` to write `.grok/config.toml` instead):
+
+```bash
+grok mcp add storefront -- npx -y storefront-mcp
+```
+
+```toml
+[mcp_servers.storefront]
+command = "npx"
+args = ["-y", "storefront-mcp"]
+```
+
+Streamable HTTP, for an agent that speaks remote MCP:
+
+```bash
+grok mcp add --transport http storefront https://TU_DOMINIO/api/mcp
+```
+
+```toml
+[mcp_servers.storefront]
+url = "https://TU_DOMINIO/api/mcp"
+```
+
 ## What is this
 
 A [Model Context Protocol](https://modelcontextprotocol.io) server, packaged
@@ -783,6 +886,109 @@ JSON-RPC por HTTP en localhost, con el chequeo real de
 Next.js) y además la página de confirmación de opt-in en
 `/api/stock-alert/confirm`. El adaptador se elige con `CATALOG_ADAPTER`
 (`memory` por defecto, `woocommerce` para el esqueleto de la Store API).
+
+## Instalar en tu cliente
+
+El paquete de npm habla **stdio**. Este repo no publica una URL. Si despliegas la ruta de Next.js, el endpoint es **Streamable HTTP** en `https://TU_DOMINIO/api/mcp`. `storefront-mcp --http` es un JSON-RPC plano en localhost para curl; ChatGPT y los otros conectores remotos no hablan con eso.
+
+Si dejas `MCP_SECRET` sin definir, solo se anuncian las tools públicas. `TU_TOKEN` es un marcador: cámbialo en tu máquina y no commitees un secreto real.
+
+### Claude Desktop y Claude Code
+
+Claude Code, por stdio:
+
+```bash
+claude mcp add storefront -- npx -y storefront-mcp
+```
+
+Claude Desktop lee `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows: `%APPDATA%\Claude\claude_desktop_config.json`). Agrega el servidor junto a las claves que ya están, cierra la app por completo y ábrela de nuevo:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"]
+    }
+  }
+}
+```
+
+Trastienda por stdio. No hay header HTTP: la compuerta es el entorno del proceso.
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"],
+      "env": { "MCP_SECRET": "TU_TOKEN" }
+    }
+  }
+}
+```
+
+Con la ruta de Next.js desplegada, Claude Code puede usar Streamable HTTP:
+
+```bash
+claude mcp add --transport http storefront https://TU_DOMINIO/api/mcp
+```
+
+### ChatGPT
+
+Los conectores de ChatGPT y el Developer mode aceptan **solo servidores HTTP remotos**. `npx storefront-mcp` es stdio, así que ChatGPT no puede lanzarlo. El conector necesita tu propia ruta desplegada, `https://TU_DOMINIO/api/mcp` (Streamable HTTP). Una instalación que solo habla stdio necesita esa URL remota, o un puente delante del proceso. Las tools públicas no piden token. Para la trastienda, manda `Authorization: Bearer TU_TOKEN`.
+
+### Cursor
+
+Archivo del proyecto `.cursor/mcp.json`, o `~/.cursor/mcp.json` para todos los proyectos. stdio:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "command": "npx",
+      "args": ["-y", "storefront-mcp"]
+    }
+  }
+}
+```
+
+Streamable HTTP, cuando tengas una URL:
+
+```json
+{
+  "mcpServers": {
+    "storefront": {
+      "url": "https://TU_DOMINIO/api/mcp"
+    }
+  }
+}
+```
+
+### Grok
+
+stdio. `grok mcp add` escribe `~/.grok/config.toml` (con `--scope project` escribe `.grok/config.toml`):
+
+```bash
+grok mcp add storefront -- npx -y storefront-mcp
+```
+
+```toml
+[mcp_servers.storefront]
+command = "npx"
+args = ["-y", "storefront-mcp"]
+```
+
+Streamable HTTP, para un agente que hable MCP remoto:
+
+```bash
+grok mcp add --transport http storefront https://TU_DOMINIO/api/mcp
+```
+
+```toml
+[mcp_servers.storefront]
+url = "https://TU_DOMINIO/api/mcp"
+```
 
 ## Qué es
 

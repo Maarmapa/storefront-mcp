@@ -1,0 +1,27 @@
+# Runs the same gate the package uses before a publish: typecheck, then
+# `npm test` (tsc of the suite, node --test, the CLI build, and the
+# stdio/HTTP checks). Pull requests and pushes to main.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
