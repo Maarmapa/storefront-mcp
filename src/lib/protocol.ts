@@ -26,7 +26,7 @@ import {
   subscribeStockAlertTool,
   type CallContext,
 } from './commerce';
-import { ToolCallError } from './errors';
+import { RATE_LIMITED_CODE, ToolCallError } from './errors';
 import {
   catalogToolDefs,
   CORE_TOOLS,
@@ -43,6 +43,7 @@ import {
   skillResourceList,
   type SkillContext,
 } from './skills';
+import { argsCount, startToolCall, type Transport } from './telemetry';
 import { checkoutMode, stockAlertMode } from './write-mode';
 
 export type { CallContext } from './commerce';
@@ -86,6 +87,7 @@ export const SERVER_INSTRUCTIONS =
 /** Per-request protocol fields of the 2026-07-28 revision (RequestMeta / ResultMeta). */
 export const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
 export const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+export const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';
 export const META_SERVER_INFO = 'io.modelcontextprotocol/serverInfo';
 /**
  * The advertised server version. It MUST match `version` in package.json and
@@ -349,6 +351,36 @@ function metaOf(params: unknown): Record<string, unknown> | undefined {
   return meta && typeof meta === 'object' && !Array.isArray(meta) ? (meta as Record<string, unknown>) : undefined;
 }
 
+/**
+ * The client's own name, when it stamps one (`_meta` clientInfo). Only the
+ * telemetry reads it, and only to pick a CLIENT FAMILY out of it — the raw
+ * string never leaves src/lib/telemetry.ts.
+ */
+export function metaClientName(params: unknown): string | undefined {
+  const info = metaOf(params)?.[META_CLIENT_INFO];
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return undefined;
+  const name = (info as { name?: unknown }).name;
+  return typeof name === 'string' ? name : undefined;
+}
+
+/**
+ * What the per-call telemetry needs to know about the transport a request
+ * arrived on, and deliberately nothing else. Both fields are RAW hints: the
+ * session id is hashed and the caller hint is collapsed to a client family
+ * inside src/lib/telemetry.ts, and neither raw value is ever recorded.
+ *
+ * Every function that takes one defaults to HTTP because the only callers of
+ * this module's dispatch are the two HTTP transports; stdio opens its own span
+ * in src/cli/cli.ts, where the SDK owns the request loop.
+ */
+export interface TransportInfo {
+  transport: Transport;
+  sessionId?: string | null;
+  caller?: string | null;
+}
+
+const HTTP_TRANSPORT: TransportInfo = { transport: 'http' };
+
 /** The protocol version a 2026-07-28 client stamps on every request's `_meta`, if any. */
 export function metaVersionOf(params: unknown): string | undefined {
   const v = metaOf(params)?.[META_PROTOCOL_VERSION];
@@ -579,6 +611,14 @@ export async function handleHttpBody(
   authorized: boolean,
   ctx: CallContext = DEFAULT_CONTEXT,
 ): Promise<{ status: number; payload: unknown } | null> {
+  // Hints for the telemetry only, and only ever in hashed/normalized form
+  // (src/lib/telemetry.ts). Reading them costs two header lookups whether or
+  // not telemetry is on, which is the whole price of the feature here.
+  const transport: TransportInfo = {
+    transport: 'http',
+    sessionId: getHeader('mcp-session-id'),
+    caller: getHeader('user-agent'),
+  };
   if (Array.isArray(body)) {
     if (body.length === 0) return { status: 400, payload: rpcError(null, -32600, 'Invalid Request: empty batch') };
     const mismatch = headerMismatch(getHeader, body);
@@ -590,7 +630,7 @@ export async function handleHttpBody(
             ? rpcError(null, -32600, 'Invalid Request: expected a JSON-RPC request object')
             : isNotification(b)
               ? null
-              : handleRequest(b, authorized, ctx),
+              : handleRequest(b, authorized, ctx, transport),
         ),
       )
     ).filter(r => r !== null);
@@ -608,7 +648,7 @@ export async function handleHttpBody(
     if (problem) return { status: 400, payload: rpcError(null, problem.code, problem.message, problem.data) };
     return null;
   }
-  const response = await handleRequest(body, authorized, ctx);
+  const response = await handleRequest(body, authorized, ctx, transport);
   if (response === null) return null;
   return { status: httpStatusFor(body, response), payload: response };
 }
@@ -617,13 +657,14 @@ export async function handleRequest(
   req: JsonRpcRequest,
   authorized: boolean,
   ctx: CallContext = DEFAULT_CONTEXT,
+  transport: TransportInfo = HTTP_TRANSPORT,
 ) {
   // 2026-07-28 makes two things the server's job before any method runs: a
   // version it does not serve is refused with the list of the ones it does,
   // and a modern request without clientCapabilities is malformed.
   const problem = metaProblemOf(req.params);
   if (problem) return rpcError(req.id, problem.code, problem.message, problem.data);
-  const response = await dispatch(req, authorized, ctx);
+  const response = await dispatch(req, authorized, ctx, transport);
   // Modern results say who answered (ResultMeta serverInfo); discover already does.
   if (response && 'result' in response && isModern(req) && req.method !== 'server/discover') {
     const result = response.result as Record<string, unknown>;
@@ -632,7 +673,12 @@ export async function handleRequest(
   return response;
 }
 
-async function dispatch(req: JsonRpcRequest, authorized: boolean, ctx: CallContext) {
+async function dispatch(
+  req: JsonRpcRequest,
+  authorized: boolean,
+  ctx: CallContext,
+  transport: TransportInfo = HTTP_TRANSPORT,
+) {
   // Every list here fits in one page and no result ever carries nextCursor, so
   // a cursor can only be stale or made up; answering it with the full list
   // would hide a client bug (pagination: invalid cursor → -32602).
@@ -656,26 +702,51 @@ async function dispatch(req: JsonRpcRequest, authorized: boolean, ctx: CallConte
     case 'tools/call': {
       const params = (req.params || {}) as { name?: string; arguments?: Record<string, unknown> };
       const name = params.name ?? '';
+      const args = params.arguments ?? {};
+      // One span per tools/call, off unless MCP_TELEMETRY=1 — with the flag
+      // unset this is a frozen no-op object and every finish() below returns
+      // immediately. Nothing in this block can change what the server answers:
+      // the telemetry only ever reads what the answer already is.
+      const span = startToolCall({
+        service: { name: getServerName(), version: SERVER_VERSION },
+        transport: transport.transport,
+        tool: name,
+        argsCount: argsCount(args),
+        sessionId: transport.sessionId,
+        caller: metaClientName(req.params) ?? transport.caller,
+      });
       // The privilege boundary, part 2: even if a caller guesses a sensitive
       // tool's name, the call is rejected before any adapter code runs.
       if (SENSITIVE_TOOLS.has(name) && !authorized) {
+        span.finish({ blocked: true, errorCode: -32001, errorClass: 'jsonrpc' });
         return rpcError(req.id, -32001, `Tool '${name}' requires authentication (Bearer MCP_SECRET)`);
       }
       try {
-        const result = await callTool(name, params.arguments ?? {}, ctx);
+        const result = await callTool(name, args, ctx);
+        const text = JSON.stringify(result, null, 2);
+        span.finish({ responseBytes: Buffer.byteLength(text, 'utf8') });
         return rpcResult(req.id, {
           resultType: 'complete',
-          content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+          content: [{ type: 'text', text }],
         });
       } catch (e) {
         // -32601 for an unknown tool is what this server has always answered,
         // and clients may rely on it, so it stays. It is NOT a missing RPC
         // method, though: httpStatusFor only turns -32601 into 404 when the
         // method itself is one dispatch does not implement.
-        if (e instanceof UnknownToolError) return rpcError(req.id, -32601, e.message);
+        if (e instanceof UnknownToolError) {
+          span.finish({ errorCode: -32601, errorClass: 'jsonrpc' });
+          return rpcError(req.id, -32601, e.message);
+        }
         // Quota and capability refusals carry their own code so an agent can
         // tell "not acceptable, back off" from "here is a result you dislike".
-        if (e instanceof ToolCallError) return rpcError(req.id, e.code, e.message);
+        if (e instanceof ToolCallError) {
+          // A quota refusal is a guard turning the call away, which is the one
+          // thing sampling must never be allowed to hide.
+          span.finish({ errorCode: e.code, errorClass: 'tool_error', blocked: e.code === RATE_LIMITED_CODE });
+          return rpcError(req.id, e.code, e.message);
+        }
+        span.finish({ errorCode: -32603, errorClass: 'exception' });
         return rpcError(req.id, -32603, `Tool error: ${(e as Error).message}`);
       }
     }

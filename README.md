@@ -735,6 +735,67 @@ the back office. It also covers the 2026-07-28 refusals above and the bodies
 that are not JSON-RPC requests (`null`, numbers, empty batches), which are
 answered with -32600 instead of executed.
 
+## Telemetry (off by default)
+
+One span per `tools/call`, exported as OTLP/HTTP or written as a JSON line, so
+you can see which tools agents actually use and which ones fail. It is **off
+unless `MCP_TELEMETRY=1`**: with the variable unset nothing here reads the
+clock, opens a socket or writes a byte.
+
+```bash
+MCP_TELEMETRY=1 \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  npx storefront-mcp                     # spans go to <endpoint>/v1/traces
+
+MCP_TELEMETRY=1 MCP_TELEMETRY_MODE=log \
+  npx storefront-mcp                     # one JSON line per call, on stderr
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `MCP_TELEMETRY` | `1` turns it on. Only that exact value. |
+| `MCP_TELEMETRY_SAMPLE` | Fraction of **successful** calls to record, `0..1` (default `1`). Errors and blocked calls are always recorded. An unparseable value falls back to `1`. |
+| `MCP_TELEMETRY_MODE` | `otlp` \| `log`. Default: `otlp` when an endpoint is set, `log` otherwise. `otlp` with no endpoint falls back to `log`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector base URL; the exporter appends `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Optional, `key=value,key2=value2`. Sent, never logged. |
+
+The span is named `tools/call <tool>`, its kind is `SERVER` on HTTP and
+`INTERNAL` on stdio, and the resource carries `service.name` and
+`service.version`.
+
+**What a span records** — and this list is the whole list, enforced by an
+allow-list in `src/lib/telemetry.ts`:
+
+`mcp.server`, `mcp.method`, `mcp.tool`, `mcp.transport`, `mcp.tool.kind`
+(`read` | `write` | `admin` | `unknown`, taken from the classification the code
+already had), `mcp.session.id` (sha256 of the session id, truncated to 12 hex —
+never the raw value), `mcp.caller` (a client *family*: `claude`, `mcpjam`,
+`cursor`, `otro` — never the raw user-agent), `mcp.args.count`,
+`mcp.response.bytes`, `mcp.guard.blocked`, `rpc.jsonrpc.error_code`,
+`mcp.error.class`.
+
+**What it never records**: argument values, argument keys, response content,
+headers, cookies, IPs, emails, order or customer data, tokens, file paths, or
+free-form error messages. The redaction function is pure and deny-by-default,
+and `tests/telemetry.test.ts` feeds it emails, Bearer tokens and file paths to
+prove none of them survive.
+
+Two guarantees worth stating plainly, because an observability feature that
+breaks the thing it observes is worse than no observability:
+
+- **The exporter can never change or delay an MCP response.** The send is
+  fire-and-forget with its failure already swallowed; a collector that is down,
+  slow or answering 500 costs the call nothing.
+- **On stdio, telemetry never touches stdout.** Stdout is the protocol channel
+  there; spans go to stderr (log mode) or over HTTP (otlp mode), and a test
+  asserts stdout stays pure JSON-RPC while telemetry is on.
+
+No new dependencies: the exporter is `fetch` and a JSON body.
+
+Known limits, honestly: each call is its own root trace (an incoming
+`traceparent` is not continued yet), and spans still in flight when the process
+exits are dropped.
+
 ## Serving MCP from your WordPress domain
 
 If your storefront runs WordPress/WooCommerce but the MCP server deploys
@@ -800,6 +861,7 @@ src/lib/ratelimit.ts          rateLimited(key,max,window) + what an in-memory li
 src/lib/client-ip.ts          caller identity: no forwarding header is trusted unless declared
 src/lib/write-mode.ts         off | dry | live per tool, + the unreserved-checkout policy
 src/lib/errors.ts             ToolCallError (quota / capability refusals)
+src/lib/telemetry.ts          one span per tools/call, off by default, allow-listed attributes
 src/app/api/stock-alert/confirm/route.ts  Next.js transport for the confirmation page
 src/lib/adapters/memory.ts    reference adapter (all five contracts, one stock source, real holds)
 src/lib/adapters/woocommerce.ts  Store API skeleton — implements only what it can answer
@@ -1521,6 +1583,67 @@ la skill de un llamador anónimo nunca menciona el back-office. También cubre l
 rechazos de 2026-07-28 de arriba y los cuerpos que no son peticiones JSON-RPC
 (`null`, números, lotes vacíos), que se responden con -32600 en vez de
 ejecutarse.
+
+## Telemetría (apagada por defecto)
+
+Un span por cada `tools/call`, exportado como OTLP/HTTP o escrito como una
+línea JSON, para poder ver qué tools usan de verdad los agentes y cuáles
+fallan. Está **apagada salvo que pongas `MCP_TELEMETRY=1`**: con la variable
+sin definir, nada de esto lee el reloj, abre un socket ni escribe un byte.
+
+```bash
+MCP_TELEMETRY=1 \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+  npx storefront-mcp                     # los spans van a <endpoint>/v1/traces
+
+MCP_TELEMETRY=1 MCP_TELEMETRY_MODE=log \
+  npx storefront-mcp                     # una línea JSON por llamada, en stderr
+```
+
+| Variable | Qué hace |
+| --- | --- |
+| `MCP_TELEMETRY` | `1` la enciende. Sólo ese valor exacto. |
+| `MCP_TELEMETRY_SAMPLE` | Fracción de las llamadas **exitosas** que se registran, `0..1` (por defecto `1`). Los errores y las llamadas bloqueadas se registran siempre. Un valor inválido vuelve a `1`. |
+| `MCP_TELEMETRY_MODE` | `otlp` \| `log`. Por defecto: `otlp` si hay endpoint, `log` si no. `otlp` sin endpoint cae a `log`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | URL base del colector; el exportador le agrega `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | Opcional, `clave=valor,clave2=valor2`. Se envían, nunca se imprimen. |
+
+El span se llama `tools/call <tool>`, su kind es `SERVER` en HTTP e `INTERNAL`
+en stdio, y el resource lleva `service.name` y `service.version`.
+
+**Lo que registra un span** — y esta lista es toda la lista, sostenida por una
+lista blanca en `src/lib/telemetry.ts`:
+
+`mcp.server`, `mcp.method`, `mcp.tool`, `mcp.transport`, `mcp.tool.kind`
+(`read` | `write` | `admin` | `unknown`, con la clasificación que el código ya
+tenía), `mcp.session.id` (sha256 del id de sesión truncado a 12 hex, nunca el
+valor crudo), `mcp.caller` (la *familia* del cliente: `claude`, `mcpjam`,
+`cursor`, `otro`, nunca el user-agent crudo), `mcp.args.count`,
+`mcp.response.bytes`, `mcp.guard.blocked`, `rpc.jsonrpc.error_code`,
+`mcp.error.class`.
+
+**Lo que nunca registra**: valores de argumentos, claves de argumentos,
+contenido de respuestas, headers, cookies, IPs, correos, datos de pedidos o
+clientes, tokens, rutas de archivo ni mensajes de error libres. La función de
+redacción es pura y deny-by-default, y `tests/telemetry.test.ts` le pasa
+correos, tokens Bearer y rutas de archivo para probar que ninguno sobrevive.
+
+Dos garantías que vale la pena decir en voz alta, porque una función de
+observabilidad que rompe lo que observa es peor que no tener ninguna:
+
+- **El exportador nunca puede cambiar ni atrasar una respuesta del MCP.** El
+  envío es fire-and-forget con su error ya tragado; un colector caído, lento o
+  que responde 500 no le cuesta nada a la llamada.
+- **En stdio la telemetría jamás toca stdout.** Ahí stdout es el canal del
+  protocolo; los spans salen por stderr (modo log) o por HTTP (modo otlp), y
+  hay un test que verifica que stdout sigue siendo puro JSON-RPC con la
+  telemetría encendida.
+
+Sin dependencias nuevas: el exportador es `fetch` y un cuerpo JSON.
+
+Límites, en honesto: cada llamada es su propia traza raíz (todavía no se
+continúa un `traceparent` entrante), y los spans que quedan en vuelo cuando el
+proceso termina se pierden.
 
 ## MCP bajo tu dominio WordPress
 

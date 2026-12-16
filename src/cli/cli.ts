@@ -29,6 +29,7 @@ import { CallToolRequestSchema, ErrorCode, McpError, type ServerResult, type Too
 import { z } from 'zod';
 import { getAdapters } from '../lib/adapters';
 import { resolveCallerFromNode, trustedProxyHeader } from '../lib/client-ip';
+import { RATE_LIMITED_CODE } from '../lib/errors';
 import { confirmUrlBase, signingSecretState } from '../lib/optin';
 import { confirmSubscriptionPage, renderConfirmPage, tokenFromBody } from '../lib/optin-page';
 import {
@@ -47,6 +48,7 @@ import {
   CURSOR_MESSAGE,
   handleHttpBody,
   hasCursor,
+  metaClientName,
   metaProblemOf,
   metaVersionOf,
   RESOURCE_TTL_MS,
@@ -56,6 +58,7 @@ import {
   visibleTools,
 } from '../lib/protocol';
 import { readSkillResource, SKILL_URI, SKILLS_EXTENSION, skillEntry, skillResourceList } from '../lib/skills';
+import { argsCount, otlpTracesUrl, sampleRate, startToolCall, telemetryEnabled, telemetryMode } from '../lib/telemetry';
 import { SENSITIVE_TOOLS } from '../lib/tools';
 import { checkoutMode, stockAlertMode, unreservedCheckoutPolicy } from '../lib/write-mode';
 
@@ -81,6 +84,17 @@ Environment:
   TRUSTED_PROXY_HEADER   name of the header YOUR edge writes with the client IP
                     (x-vercel-forwarded-for, cf-connecting-ip, ...). Unset means
                     forwarding headers are ignored, because a caller can write them.
+
+Telemetry (one span per tools/call — OFF unless turned on):
+  MCP_TELEMETRY     "1" turns it on. Unset: no clock, no socket, no output.
+  MCP_TELEMETRY_MODE   otlp | log. Default otlp when an endpoint is set, else log.
+                    log writes one JSON line per call to STDERR, never stdout.
+  MCP_TELEMETRY_SAMPLE  0..1 (default 1), fraction of SUCCESSFUL calls recorded.
+                    Errors and blocked calls are always recorded.
+  OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_HEADERS   collector base URL
+                    (the exporter appends /v1/traces) and optional headers.
+  Spans carry the tool name, argument COUNT, response SIZE and error code —
+  never argument values, response content, headers, emails or order data.
 
 Write tools (public but guarded — both DRY unless turned on by name):
   CHECKOUT_MODE     off | dry (default) | live   create_checkout
@@ -129,6 +143,24 @@ function writeToolStatus(tools: Array<{ name: string }>): string {
     ),
     describe('subscribe_stock_alert', stockAlertMode(), !!notify, 'needs notify adapter'),
   ].join(', ');
+}
+
+/**
+ * Say at startup whether telemetry is on and where it goes — printed only
+ * when it IS on. A feature that is silent when off and silent when on gives an
+ * operator no way to tell "the flag did not take" from "no calls yet". The
+ * endpoint URL is printed; OTEL_EXPORTER_OTLP_HEADERS never is, because that
+ * is where the collector credential lives.
+ */
+function telemetryStatus(): string | null {
+  if (!telemetryEnabled()) return null;
+  const mode = telemetryMode();
+  const where = mode === 'otlp' ? otlpTracesUrl() : 'stderr (one JSON line per call)';
+  const sample = sampleRate();
+  return (
+    `telemetry ON — mode=${mode} → ${where}` +
+    (sample < 1 ? `, sampling ${sample} of successful calls (errors and blocks always recorded)` : '')
+  );
 }
 
 /**
@@ -223,21 +255,46 @@ async function runStdio(): Promise<void> {
   server.setRequestHandler(CallToolRequestSchema, async req => {
     checkMeta(req.params);
     const name = req.params.name;
+    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    // The same span the HTTP transports open (src/lib/protocol.ts), with the
+    // transport this one actually is. Off unless MCP_TELEMETRY=1, and when it
+    // is on it writes to stderr or to the OTLP endpoint — never to stdout,
+    // which on this transport is the protocol channel.
+    //
+    // There is no session on stdio: one process, one client, and no id to
+    // hash. The caller hint is whatever the client calls itself.
+    const span = startToolCall({
+      service: { name: getServerName(), version: SERVER_VERSION },
+      transport: 'stdio',
+      tool: name,
+      argsCount: argsCount(args),
+      caller: metaClientName(req.params) ?? server.getClientVersion()?.name,
+    });
     if (SENSITIVE_TOOLS.has(name) && !authorized) {
+      span.finish({ blocked: true, errorCode: -32001, errorClass: 'jsonrpc' });
       throw new McpError(-32001, `Tool '${name}' requires authentication (set MCP_SECRET in the env)`);
     }
     try {
       // One local process talking to one client on one machine: the caller IS
       // identified, and it is this process.
-      const result = await callTool(name, (req.params.arguments ?? {}) as Record<string, unknown>, {
+      const result = await callTool(name, args, {
         clientKey: 'stdio',
         attributed: true,
       });
-      return { resultType: 'complete', content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+      const text = JSON.stringify(result, null, 2);
+      span.finish({ responseBytes: Buffer.byteLength(text, 'utf8') });
+      return { resultType: 'complete', content: [{ type: 'text', text }] };
     } catch (e) {
       // Same code the HTTP transports answer, and what this server has always answered.
-      if (e instanceof UnknownToolError) throw new McpError(ErrorCode.MethodNotFound, e.message);
-      if (e instanceof ToolCallError) throw new McpError(e.code, e.message);
+      if (e instanceof UnknownToolError) {
+        span.finish({ errorCode: ErrorCode.MethodNotFound, errorClass: 'jsonrpc' });
+        throw new McpError(ErrorCode.MethodNotFound, e.message);
+      }
+      if (e instanceof ToolCallError) {
+        span.finish({ errorCode: e.code, errorClass: 'tool_error', blocked: e.code === RATE_LIMITED_CODE });
+        throw new McpError(e.code, e.message);
+      }
+      span.finish({ errorCode: ErrorCode.InternalError, errorClass: 'exception' });
       throw new McpError(ErrorCode.InternalError, `Tool error: ${(e as Error).message}`);
     }
   });
@@ -312,6 +369,8 @@ async function runStdio(): Promise<void> {
       `tools=${tools.length} (sensitive ${authorized ? 'unlocked via MCP_SECRET' : 'hidden: MCP_SECRET not set'}` +
       `; write tools: ${writeToolStatus(tools)})`,
   );
+  const telemetry = telemetryStatus();
+  if (telemetry) log(telemetry);
   for (const w of startupWarnings()) log(`WARNING: ${w}`);
 }
 
@@ -440,6 +499,8 @@ function runHttp(port: number, host: string): void {
           'ignored). Behind a proxy, set TRUSTED_PROXY_HEADER or every caller looks like the proxy.',
     );
     log(`write tools: ${writeToolStatus(visibleTools(false))}`);
+    const telemetry = telemetryStatus();
+    if (telemetry) log(telemetry);
     for (const w of startupWarnings()) log(`WARNING: ${w}`);
   });
 }
